@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MomentumScore v21.27.16</title>
+<title>MomentumScore v21.27.17</title>
 <style>
 :root{
   --bg:#07111c;--card:#102131;--card2:#0b1926;--line:#294258;
@@ -292,7 +292,7 @@ th{position:sticky;top:0;background:var(--card);z-index:2}
 </head>
 <body>
 <header>
-<h1>MomentumScore v21.27.16 – Hybrid speglar Vit exakt när Grön är av</h1>
+<h1>MomentumScore v21.27.17 – Säkert veckolås och återställning av saknade veckor</h1>
 <div class="tabs">
 <button class="tab active" data-tab="dashboard">Översikt</button>
 <button class="tab" data-tab="input">Mata in</button>
@@ -9487,32 +9487,57 @@ function benchmarkValueExact(market,date){
   const p=(benchmarkHistories[market]||[]).find(x=>String(x?.date||'').slice(0,10)===target);
   return p&&Number.isFinite(num(p.close))?num(p.close):NaN
 }
-// v21.27.12: fail-closed Friday data gate. EVERY tracked ticker must have an
-// exact positive daily close AND enough history to compute MA200 trend at cutoff.
-// Never infer a Friday close from last known price, lastUpdate, or a weekend score.
+// v21.27.17: verify the eligible Friday universe, not every input row.
+// A newly added, not yet technically eligible instrument cannot freeze all models.
+// A previously eligible instrument or a held instrument with missing data is
+// still a hard block, so a temporary Yahoo failure cannot cause a forced sale.
 let weeklyLastBlock=null;
 const WEEKLY_MIN_TECHNICAL_DAYS=263;
-function weeklyFridayDataReadiness(cutoffDate,market=loadWeeklySettings().benchmarkMarket||'SE'){
+function weeklyInstrumentIsPlaceholder(row){
+  return !String(row?.ticker||'').trim() ||
+    /^bank,\s*finans och investmentbolag$/i.test(String(row?.ticker||'').trim());
+}
+function weeklyFridayDataReadiness(cutoffDate,market=loadWeeklySettings().benchmarkMarket||'SE',previousSnapshot=null){
   const date=String(cutoffDate||'').slice(0,10);
-  const missing=[],short=[];
-  const b=benchmarkValueExact(market,date);
-  const se=benchmarkValueExact('SE',date);
+  const cutoff=fridayCutoffMoment(dateAtLocalNoon(date)).getTime();
+  const previous=previousSnapshot||previousWeeklySnapshotBefore(date);
+  const held=new Set(Object.values(previous?.portfolios||{}).flatMap(p=>(p.members||[]).map(weeklyMemberKey)));
+  const missing=[],short=[],excluded=[],eligible=[];
+  const b=benchmarkValueExact(market,date),se=benchmarkValueExact('SE',date);
   if(!Number.isFinite(b)||b<=0)missing.push('Index '+benchmarkSymbol(market)+' '+date);
   if(!Number.isFinite(se)||se<=0)missing.push('OMXSPI (Grön) '+date);
   const indexHistory=(benchmarkHistories.SE||[]).filter(p=>String(p?.date||'').slice(0,10)<=date&&num(p?.close)>0);
   if(indexHistory.length<WEEKLY_MIN_TECHNICAL_DAYS)short.push('OMXSPI: '+indexHistory.length+' dagar');
   for(const row of rows){
     const ticker=row.ticker||row.company||'Okänd';
-    const hist=(Array.isArray(row.priceHistory)?row.priceHistory:[])
-      .filter(p=>String(p?.date||'').slice(0,10)<=date&&num(p?.close)>0);
-    if(!hist.some(p=>String(p.date).slice(0,10)===date))missing.push(ticker);
-    if(hist.length<WEEKLY_MIN_TECHNICAL_DAYS)short.push(ticker+': '+hist.length+' dagar');
+    const created=new Date(row.createdAt||'').getTime();
+    if(weeklyInstrumentIsPlaceholder(row)){
+      excluded.push({ticker,reason:'Inte en aktiepost'});continue;
+    }
+    if(Number.isFinite(created)&&created>cutoff){
+      excluded.push({ticker,reason:'Tillkom efter cutoff'});continue;
+    }
+    const hist=priceHistoryOnOrBefore(row,date).filter(p=>Number.isFinite(num(p?.close))&&num(p.close)>0);
+    const hasFriday=hist.some(p=>String(p.date).slice(0,10)===date);
+    if(hasFriday&&hist.length>=WEEKLY_MIN_TECHNICAL_DAYS){eligible.push(row);continue;}
+    const createdDate=Number.isFinite(created)?isoDate(new Date(created)):'';
+    const established=hist.some((p,i)=>i>=WEEKLY_MIN_TECHNICAL_DAYS-1&&String(p.date).slice(0,10)>=createdDate);
+    if(held.has(weeklyMemberKey(row))||established){
+      if(!hasFriday)missing.push(ticker);
+      if(hist.length<WEEKLY_MIN_TECHNICAL_DAYS)short.push(ticker+': '+hist.length+' dagar');
+    }else{
+      excluded.push({ticker,reason:(!hasFriday?'Saknad exakt fredagskurs':'')+(!hasFriday&&hist.length<WEEKLY_MIN_TECHNICAL_DAYS?'; ':'')+(hist.length<WEEKLY_MIN_TECHNICAL_DAYS?'Endast '+hist.length+' handelsdagar':'')});
+    }
   }
-  const ready=rows.length>=10&&missing.length===0&&short.length===0;
-  return {ready,date,market,checkedStocks:rows.length,missing,short,
-    reason:rows.length<10?'Färre än 10 aktier i databasen':
-      missing.length?`Saknad exakt fredagsstängning (${missing.length}): ${missing.slice(0,6).join(', ')}${missing.length>6?' …':''}`:
-      short.length?`För kort kurshistorik (${short.length}): ${short.slice(0,6).join(', ')}${short.length>6?' …':''}`:'Alla fredagskurser och tekniska underlag verifierade'};
+  // A removed holding must also be resolved rather than silently sold.
+  const present=new Set(rows.map(weeklyMemberKey));
+  for(const key of held)if(!present.has(key))missing.push('Tidigare innehav saknas: '+key);
+  const ready=eligible.length>=10&&missing.length===0&&short.length===0;
+  return {ready,date,market,checkedStocks:rows.length,eligible,excluded,missing,short,
+    reason:missing.length?`Saknad exakt fredagsstängning (${missing.length}): ${missing.join(', ')}`:
+      short.length?`För kort kurshistorik (${short.length}): ${short.join(', ')}`:
+      eligible.length<10?'Färre än 10 verifierade aktier':`${eligible.length} aktier med verifierad fredagskurs och historik`+
+      (excluded.length?`; ${excluded.length} ej valbara: ${excluded.map(x=>x.ticker+' ('+x.reason+')').join(', ')}`:'')};
 }
 function weeklyReadinessForTarget(){
   const friday=latestCompletedFriday(new Date());
@@ -9524,10 +9549,11 @@ function renderWeeklyFreshnessStatus(){
   const el=document.getElementById('weeklyFreshnessStatus');
   if(!el)return;
   const r=weeklyReadinessForTarget();
+  if(weeklyLastBlock&&!r.alreadyLocked){el.textContent=`v21.27.17 · ${weeklyLastBlock.weekKey||r.weekKey} · NY VECKA SPÄRRAD – ${weeklyLastBlock.reason}. Gamla veckor lämnas orörda.`;el.style.color='var(--yellow)';return;}
   const lock=r.alreadyLocked?'Veckan är redan sparad och ändras inte automatiskt.':
     r.ready?'Veckan får låsas från verifierade fredagskurser.':
     'NY VECKA SPÄRRAD – hämta/komplettera kurshistoriken och försök igen.';
-  el.textContent=`v21.27.13 · ${r.weekKey} · Handelsdag ${r.date} · ${lock} ${r.reason}. `+
+  el.textContent=`v21.27.17 · ${r.weekKey} · Handelsdag ${r.date} · ${lock} ${r.reason}. `+
     'Gamla veckor lämnas orörda. Använd ”Granska låsta veckor” för avvikelser.';
   el.style.color=r.alreadyLocked?'':r.ready?'var(--green)':'var(--yellow)';
 }
@@ -10070,20 +10096,36 @@ function fiveModelMembersAtFriday(cutoffDate,previousSnapshot=null){
   const hybrid=hybridProductionMembers(cutoffDate,previousSnapshot);
   return{blue,white,average,green,hybrid}
 }
-function buildCanonicalHistoricalWeeklySnapshot(friday,previousSnapshot=null){
+function buildCanonicalHistoricalWeeklySnapshot(friday,previousSnapshot=null,asOfFundamentals=false){
   const cutoffDate=isoDate(friday);
   const monday=followingMonday(friday);
   const targetInfo=isoWeekInfo(monday);
   const settings=loadWeeklySettings();
   const benchmarkMarket=settings.benchmarkMarket||'SE';
-  const readiness=weeklyFridayDataReadiness(cutoffDate,benchmarkMarket);
+  const readiness=weeklyFridayDataReadiness(cutoffDate,benchmarkMarket,previousSnapshot);
   if(!readiness.ready){
     weeklyLastBlock={...readiness,weekKey:targetInfo.key};
     console.warn('Veckolås avbrutet (ingen gammal kurs eller poäng får användas):',weeklyLastBlock);
     return null
   }
 
-  const members=fiveModelMembersAtFriday(cutoffDate,previousSnapshot);
+  // All five models must use the SAME verified universe. Reconstructed
+  // weeks use dated fundamental inputs and never a later day's prices.
+  const originalRows=rows;
+  let members;
+  try{
+    rows=readiness.eligible.map(row=>{
+      const historical=asOfFundamentals?historicalRowAsOfV212714(row,cutoffDate).row:row;
+      if(!historical)throw new Error('Historisk aktiepost kunde inte återskapas: '+row.ticker);
+      const prices=priceHistoryOnOrBefore(historical,cutoffDate).filter(p=>Number.isFinite(num(p?.close))&&num(p.close)>0);
+      return {...historical,...technicalFromPriceHistory(prices),priceHistory:prices};
+    });
+    invalidateModelDayCaches();
+    members=fiveModelMembersAtFriday(cutoffDate,previousSnapshot);
+  }catch(error){
+    weeklyLastBlock={weekKey:targetInfo.key,date:cutoffDate,reason:error.message};
+    return null;
+  }finally{rows=originalRows;invalidateModelDayCaches();}
   const coreModels=['blue','white','average'];
   if(WEEKLY_MODELS.some(model=>(members[model]||[]).length!==10)){
     weeklyLastBlock={weekKey:targetInfo.key,date:cutoffDate,reason:'Alla fem modeller kunde inte ge exakt tio giltiga innehav.'};
@@ -10113,7 +10155,10 @@ function buildCanonicalHistoricalWeeklySnapshot(friday,previousSnapshot=null){
     selectionSource:'locked-friday-close-five-model-v1',
     weeklyLockVersion:7,
     dataVerifiedDate:cutoffDate,
-    dataVerificationRule:'exact-friday-all-stocks-index-263-trading-days',
+    dataVerificationRule:'exact-friday-eligible-stocks-index-263-trading-days',
+    dataVerifiedStockCount:readiness.eligible.length,
+    dataExcludedStocks:readiness.excluded,
+    reconstructed:asOfFundamentals,
     benchmarkMarket,
     benchmarkSymbol:benchmarkSymbol(benchmarkMarket),
     benchmarkStart,
@@ -10133,21 +10178,30 @@ function persistCanonicalWeeklySnapshot(snapshot,automatic=true){
   // Final independent check immediately before writing the immutable snapshot.
   const cutoff=String(snapshot.executionDate||'').slice(0,10);
   const readiness=weeklyFridayDataReadiness(cutoff,snapshot.benchmarkMarket||'SE');
-  if(!readiness.ready)return false;
+  if(!readiness.ready){weeklyLastBlock={...readiness,weekKey:snapshot.weekKey};return false;}
+  const eligibleKeys=new Set(readiness.eligible.map(weeklyMemberKey));
   for(const model of WEEKLY_MODELS){
     const members=snapshot.portfolios?.[model]?.members||[];
     if(members.length!==10)return false;
     for(const member of members){
       const exact=exactStockClose(member,cutoff);
-      if(!Number.isFinite(exact)||exact<=0||Math.abs(exact-num(member.startPrice))>0.00001){
+      if(!eligibleKeys.has(weeklyMemberKey(member))||!Number.isFinite(exact)||exact<=0||Math.abs(exact-num(member.startPrice))>0.00001){
         weeklyLastBlock={weekKey:snapshot.weekKey,date:cutoff,reason:'Fel startkurs i '+model+' för '+(member.ticker||member.company)};
         return false
       }
     }
   }
-  weeklyPortfolios.push(snapshot);
-  weeklyPortfolios.sort((a,b)=>String(b.lockDate||b.executionDate||'').localeCompare(String(a.lockDate||a.executionDate||'')));
-  weeklyPersist();
+  const original=weeklyPortfolios;
+  const stored=localStorage.getItem(weeklyPortfolioKey);
+  try{
+    weeklyPortfolios=[...original,snapshot].sort((a,b)=>String(b.lockDate||b.executionDate||'').localeCompare(String(a.lockDate||a.executionDate||'')));
+    weeklyPersist();
+  }catch(error){
+    weeklyPortfolios=original;
+    try{if(stored===null)localStorage.removeItem(weeklyPortfolioKey);else localStorage.setItem(weeklyPortfolioKey,stored);}catch(_){ }
+    weeklyLastBlock={weekKey:snapshot.weekKey,date:cutoff,reason:'Lagringsfel: '+error.message};
+    return false;
+  }
   if(!automatic)toast(`${snapshot.weekKey} låstes med femmodellsmotorn från fredagens close`);
   return true
 }
@@ -10155,7 +10209,11 @@ function createWeekendLockedSnapshotFromFriday(friday,automatic=true){
   const cutoffDate=isoDate(friday),targetInfo=isoWeekInfo(followingMonday(friday));
   if(weeklyPortfolios.some(s=>s.weekKey===targetInfo.key))return false;
   const previousSnapshot=previousWeeklySnapshotBefore(cutoffDate,targetInfo.key);
-  return persistCanonicalWeeklySnapshot(buildCanonicalHistoricalWeeklySnapshot(friday,previousSnapshot),automatic)
+  // Never jump over a missing predecessor (also for manual locks).
+  if(previousSnapshot&&addIsoDays(String(previousSnapshot.lockDate||previousSnapshot.executionDate).slice(0,10),7)!==cutoffDate){
+    weeklyLastBlock={weekKey:targetInfo.key,date:cutoffDate,reason:'En tidigare vecka saknas; återställ veckorna i ordning.'};return false;
+  }
+  return persistCanonicalWeeklySnapshot(buildCanonicalHistoricalWeeklySnapshot(friday,previousSnapshot,cutoffDate<todayISO()),automatic)
 }
 function createHistoricalWeeklySnapshot(friday,automatic=true){
   return createWeekendLockedSnapshotFromFriday(friday,automatic)
@@ -10436,7 +10494,7 @@ function backfillMissingWeeklyPortfolios(){
       friday.setHours(12,0,0,0);
 
       if(createHistoricalWeeklySnapshot(friday,true))created++;
-      else break; // Ingen hoppa-över-vecka: Top20-hysteres kräver rätt föregångare.
+      else {renderWeeklyFreshnessStatus();return created;} // Ingen hoppa-över-vecka.
     }
     monday.setDate(monday.getDate()+7)
   }
@@ -10946,6 +11004,7 @@ async function repairAllDailyPriceHistoryV212(statusEl=null,force=false){
     // Inga manuella eller fundamentala fält ändras.
     for(let i=0;i<rows.length;i++){
       const r=rows[i];
+      if(weeklyInstrumentIsPlaceholder(r))continue;
       const symbol=(r.yahooSymbol||inferYahooSymbol(r.ticker,r.market)).trim();
       if(statusEl)statusEl.textContent=`Reparerar kurshistorik ${i+1}/${rows.length}: ${r.company||r.ticker||symbol}`;
       if(!symbol){
@@ -11063,6 +11122,7 @@ async function updateAllPrices(silent=false){
   try{
     for(let i=0;i<rows.length;i++){
       const r=rows[i],symbol=(r.yahooSymbol||inferYahooSymbol(r.ticker,r.market)).trim();
+      if(weeklyInstrumentIsPlaceholder(r))continue;
       status.textContent='Uppdaterar '+(i+1)+' av '+rows.length+': '+(r.company||r.ticker||symbol);
       if(dashBtn){dashBtn.textContent='⏳ Uppdaterar... '+Math.round(((i+1)/rows.length)*100)+' %';}
       if(!symbol){failed.push((r.company||r.ticker||'Okänt')+': Yahoo-symbol saknas');continue}
@@ -11136,7 +11196,10 @@ async function updateAllPrices(silent=false){
     const importedDays=rows.reduce((s,r)=>s+Number(r.lastAddedDailyCount||0),0);
     const sources=[...new Set(rows.map(r=>r.marketDataSource).filter(Boolean))];
     status.innerHTML='<b>'+ok+' bolag uppdaterades och sparades.</b><br>Ren dagsmotor: Yahoo daily mergas först. Om daily saknar föregående session fyller Workern den från Yahoo 5d/1m innan dagens % och poängdelta räknas. Nya dagsrader: <b>'+importedDays+'</b>. Källa: '+(sources.join(', ')||'Yahoo')+'.'
-    if(!silent&&failed.length===rows.length)alert('Ingen kurs kunde hämtas. Kontrollera internetanslutning och Yahoo-symboler.');
+    if(failed.length){const msg=document.createElement('div');msg.textContent='Kursfel ('+failed.length+'): '+failed.join(' · ');status.appendChild(msg);}
+    if(weeklyError||weeklyLastBlock){const msg=document.createElement('div');msg.textContent='Veckolås: '+(weeklyError||((weeklyLastBlock.weekKey||'')+' – '+weeklyLastBlock.reason));status.appendChild(msg);}
+    else if(weeklyCreated){const msg=document.createElement('div');msg.textContent='Saknade veckor har skapats kronologiskt. Tidigare veckor är oförändrade.';status.appendChild(msg);}
+    if(!silent&&ok===0)alert('Ingen kurs kunde hämtas. Kontrollera internetanslutning och Yahoo-symboler.');
   }catch(e){
     if(!marketDataCommitted){
       rows=beforeAll;
@@ -11443,7 +11506,7 @@ function auditLockedWeeklyPortfoliosV212712(){
           missing:readiness.missing,short:readiness.short},
         status:indexMismatch||priceMismatches.length||missingHistoricalPrices.length||!readiness.ready?'kontrollera':'godkänd'}
     });
-  return {engine:'MomentumScore v21.27.16',createdAt:nowISO(),readOnly:true,
+  return {engine:'MomentumScore v21.27.17',createdAt:nowISO(),readOnly:true,
     note:'Endast avvikelsekontroll; historiska val/affärer har inte ändrats.',
     totalWeeks:weeks.length,flaggedWeeks:weeks.filter(w=>w.status!=='godkänd').length,weeks}
 }
@@ -11537,7 +11600,8 @@ function historyFirstWeekCoverageV212713(){
   const marketCodes=[...new Set(['SE',loadWeeklySettings().benchmarkMarket||'SE'])];
   const instruments=[
     ...marketCodes.map(m=>({type:'index',id:m,label:benchmarkSymbol(m),symbol:benchmarkSymbol(m),history:benchmarkHistories[m]||[]})),
-    ...rows.map((r,i)=>({type:'stock',id:i,label:r.company||r.ticker||String(i+1),symbol:String(r.yahooSymbol||inferYahooSymbol(r.ticker,r.market)).trim(),history:r.priceHistory||[]}))
+    ...rows.map((r,i)=>({type:'stock',id:i,label:r.company||r.ticker||String(i+1),symbol:String(r.yahooSymbol||inferYahooSymbol(r.ticker,r.market)).trim(),history:r.priceHistory||[],row:r}))
+      .filter(x=>!weeklyInstrumentIsPlaceholder(x.row)&&!(new Date(x.row.createdAt||'').getTime()>fridayCutoffMoment(dateAtLocalNoon(first)).getTime()))
   ];
   const incomplete=[];
   for(const item of instruments){
