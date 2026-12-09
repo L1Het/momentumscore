@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MomentumScore v21.27.17</title>
+<title>MomentumScore v21.27.19</title>
 <style>
 :root{
   --bg:#07111c;--card:#102131;--card2:#0b1926;--line:#294258;
@@ -292,7 +292,7 @@ th{position:sticky;top:0;background:var(--card);z-index:2}
 </head>
 <body>
 <header>
-<h1>MomentumScore v21.27.17 – Säkert veckolås och återställning av saknade veckor</h1>
+<h1>MomentumScore v21.27.19 – Säkert veckolås och återställning av saknade veckor</h1>
 <div class="tabs">
 <button class="tab active" data-tab="dashboard">Översikt</button>
 <button class="tab" data-tab="input">Mata in</button>
@@ -640,6 +640,7 @@ De fyra faktorerna och vikterna 10/30/30/30 är låsta. Endast platåernas grän
 <h2>Data och säkerhetskopiering</h2>
 <div class="actions" style="margin:0;align-items:end">
 <button class="secondary" id="exportBtn">Spara som…</button>
+<button class="secondary" id="exportCompactMobileBtn" type="button">Spara kompakt mobilbackup</button>
 <button class="secondary" id="chooseImportFile" type="button">Importera datafil…</button>
 <input type="file" id="importFile" accept=".json,application/json" class="hidden">
 </div>
@@ -666,6 +667,7 @@ De fyra faktorerna och vikterna 10/30/30/30 är låsta. Endast platåernas grän
   <div class="actions">
     <button class="secondary" id="checkDatabase">Kontrollera databas</button>
     <button class="secondary" id="cleanupDatabase">Städa databas</button>
+    <button class="secondary" id="compactMobileDatabase" type="button">Mobilanpassa lagring</button>
     <button class="secondary" onclick="runManualDailyGapRepairV212()">Reparera saknade kursdagar</button>
     <button class="secondary" onclick="showHistoricalPortfolioAuditV2121()">Kontrollera gamla portföljer</button>
   </div>
@@ -1888,18 +1890,51 @@ function migrateDatabase(inputRows){
   return migrated;
 }
 
+// v21.27.19: lossless compact local storage. All engines still receive ordinary row objects.
+function packRowsForStorage(source){
+  const dates=[],lookup=new Map();
+  const packed=source.map(row=>{
+    const history=row?.priceHistory;
+    if(!Array.isArray(history)||!history.every(p=>p&&Object.keys(p).join(',')==='date,close'&&typeof p.date==='string'&&typeof p.close==='number'&&Number.isFinite(p.close)))return row;
+    const pairs=[];
+    for(const p of history){
+      if(!lookup.has(p.date)){lookup.set(p.date,dates.length);dates.push(p.date)}
+      pairs.push(lookup.get(p.date),p.close);
+    }
+    return {...row,priceHistory:{pairs}};
+  });
+  return {format:'MomentumScoreRowsCompact1',dates,rows:packed};
+}
+function unpackRowsFromStorage(value){
+  if(Array.isArray(value)||value===null)return value;
+  if(value?.format!=='MomentumScoreRowsCompact1'||!Array.isArray(value.dates)||!Array.isArray(value.rows))throw new Error('Okänt bolagsdatabasformat');
+  return value.rows.map(row=>{
+    const history=row?.priceHistory;
+    if(!history||Array.isArray(history))return row;
+    const pairs=history.pairs;
+    if(!Array.isArray(pairs)||pairs.length%2)throw new Error('Skadad kompakt kurshistorik');
+    const points=[];
+    for(let i=0;i<pairs.length;i+=2){
+      const idx=pairs[i],close=pairs[i+1];
+      if(!Number.isInteger(idx)||idx<0||idx>=value.dates.length||typeof value.dates[idx]!=='string'||typeof close!=='number'||!Number.isFinite(close))throw new Error('Skadad kompakt kursrad');
+      points.push({date:value.dates[idx],close});
+    }
+    return {...row,priceHistory:points};
+  });
+}
+function serializeRowsForStorage(source){return JSON.stringify(packRowsForStorage(source))}
 function loadAndMigrate(){
   try{
-    const x=JSON.parse(localStorage.getItem(storageKey)||'null');
+    const x=unpackRowsFromStorage(JSON.parse(localStorage.getItem(storageKey)||'null'));
     if(Array.isArray(x)){
       const y=migrateDatabase(x);
-      localStorage.setItem(storageKey,JSON.stringify(y));
+      localStorage.setItem(storageKey,serializeRowsForStorage(y));
       return y;
     }
   }catch(e){
     console.error('Migrering misslyckades – laddar den orörda lokala databasen',e);
     try{
-      const untouched=JSON.parse(localStorage.getItem(storageKey)||'null');
+      const untouched=unpackRowsFromStorage(JSON.parse(localStorage.getItem(storageKey)||'null'));
       if(Array.isArray(untouched))return untouched
     }catch{}
   }
@@ -1908,7 +1943,7 @@ function loadAndMigrate(){
       const x=JSON.parse(localStorage.getItem(k)||'null');
       if(Array.isArray(x)&&x.length){
         const y=migrateDatabase(x);
-        localStorage.setItem(storageKey,JSON.stringify(y));
+        localStorage.setItem(storageKey,serializeRowsForStorage(y));
         return y;
       }
     }catch(e){console.error('Migrering från äldre nyckel misslyckades',e)}
@@ -1916,7 +1951,7 @@ function loadAndMigrate(){
   localStorage.setItem(dbVersionKey,String(appDbVersion));
   return [];
 }
-function persist(){localStorage.setItem(storageKey,JSON.stringify(rows))} function formRow(){const r={};ids.forEach(k=>r[k]=document.getElementById(k).value.trim());return r} function cls(v){return v>=80?'good':v>=70?'warn':'bad'}
+function persist(){localStorage.setItem(storageKey,serializeRowsForStorage(rows))} function formRow(){const r={};ids.forEach(k=>r[k]=document.getElementById(k).value.trim());return r} function cls(v){return v>=80?'good':v>=70?'warn':'bad'}
 function holdings(r){let shares=0,cost=0,realized=0,dividends=0,fees=0,ever=false;for(const t of r.transactions||[]){const q=num(t.qty)||0,p=num(t.price)||0,f=num(t.fee)||0,d=num(t.dividend)||0;fees+=f;if(['Köp','Öka'].includes(t.type)){shares+=q;cost+=q*p+f;ever=true}else if(['Minska','Sälj'].includes(t.type)){const avg=shares>0?cost/shares:0,sq=Math.min(q,shares);realized+=sq*p-f-sq*avg;shares-=sq;cost-=sq*avg;if(shares<1e-9){shares=0;cost=0}ever=true}else if(t.type==='Utdelning')dividends+=d}return{shares,avg:shares>0?cost/shares:0,realized,dividends,fees,ever}}
 
 function growthLabel(r){return (r?.companyType||document.getElementById('companyType').value)==='investment'?'EK-tillväxt':'Omsättning'}
@@ -2044,8 +2079,8 @@ function removeRecreatableLocalCaches(){
 function leanStoragePreview(){
   const compact=buildLeanRows(rows);
   return{
-    before:byteSize(rows),
-    after:byteSize(compact),
+    before:byteSize(localStorage.getItem(storageKey)||serializeRowsForStorage(rows)),
+    after:byteSize(serializeRowsForStorage(compact)),
     compact
   }
 }
@@ -2054,7 +2089,7 @@ function applyLeanStorageCleanup({silent=false}={}){
   const freedCache=removeRecreatableLocalCaches();
 
   try{
-    localStorage.setItem(storageKey,JSON.stringify(preview.compact));
+    localStorage.setItem(storageKey,serializeRowsForStorage(preview.compact));
     rows=preview.compact;
     localStorage.setItem(LEAN_STORAGE_MARKER,nowISO());
 
@@ -2072,7 +2107,7 @@ function applyLeanStorageCleanup({silent=false}={}){
 }
 function autoLeanStorageIfNeeded(){
   // User-approved cleanup: run only when the actual row database is near the old safety ceiling.
-  const before=byteSize(rows);
+  const before=byteSize(localStorage.getItem(storageKey)||serializeRowsForStorage(rows));
   if(before<3900000)return null;
   try{return applyLeanStorageCleanup({silent:true})}
   catch(error){console.error('Automatisk databasstädning misslyckades',error);return null}
@@ -2089,7 +2124,7 @@ function totalKnownLocalStorageBytes(){
 }
 
 
-const CODE_AUDIT_VERSION='20.9.0';
+const CODE_AUDIT_VERSION='21.27.19';
 
 
 
@@ -2277,7 +2312,7 @@ function runtimeCodeAudit(){
   const malformedWeeks=weeklyPortfolios.filter(s=>!s?.weekKey||!s?.activationDate||!s?.portfolios).length;
   const rollingModels=['blue','white','average','green','hybrid'].map(model=>{
     try{
-      const p=rollingPortfolio(model);
+      const p=buildRollingPortfolio(model,'');
       return{model,ok:!!p,warnings:p?.warnings?.length||0}
     }catch(error){
       return{model,ok:false,warnings:1,error:error?.message||String(error)}
@@ -2285,9 +2320,6 @@ function runtimeCodeAudit(){
   });
   const currentWeekKey=isoWeekInfo(dateAtLocalNoon(todayISO())).key;
   const currentWeekExists=weeklyPortfolios.some(s=>s?.weekKey===currentWeekKey);
-  const dailyRepairDone=localStorage.getItem(DAILY_GAP_REPAIR_V212_KEY)==='done';
-  const historicalPortfolioAudit=historicalPortfolioAuditSummaryV2121();
-  const rollingTradeAudit=rollingHistoricalTradeAuditV2122();
   return{
     version:CODE_AUDIT_VERSION,
     duplicateWeeks,
@@ -2305,7 +2337,7 @@ function databaseHealth(){
   const marketPoints=rows.reduce((s,r)=>s+(r.marketHistory?.length||0),0);
   const transactions=rows.reduce((s,r)=>s+(r.transactions?.length||0),0);
   const priceDays=rows.reduce((s,r)=>s+(r.priceHistory?.length||0),0);
-  const storageBytes=byteSize(rows);
+  const storageBytes=byteSize(localStorage.getItem(storageKey)||serializeRowsForStorage(rows));
   const totalStorageBytes=totalKnownLocalStorageBytes();
   const missingSymbols=rows.filter(r=>!String(r.yahooSymbol||'').trim()).map(r=>r.ticker||r.company);
   const shortHistory=rows.filter(r=>(r.priceHistory?.length||0)<263).map(r=>r.ticker||r.company);
@@ -2313,20 +2345,22 @@ function databaseHealth(){
   const codeAudit=runtimeCodeAudit();
   const duplicateWeeks=weeklyPortfolios.length-new Set(weeklyPortfolios.map(s=>s.weekKey)).size;
   const unlockedWeeks=weeklyPortfolios.filter(s=>!s?.weeklyLockVersion).length;
-  const bw31=blueSnapshotByWeek('2026-W31'),bw32=blueSnapshotByWeek('2026-W32'),bw33=blueSnapshotByWeek('2026-W33');
-  const blue31=new Set((bw31?.portfolios?.blue?.members||[]).map(memberTickerKey));
-  const blue32=new Set((bw32?.portfolios?.blue?.members||[]).map(memberTickerKey));
-  const blue33=new Set((bw33?.portfolios?.blue?.members||[]).map(memberTickerKey));
+  const blueMembersForWeek=key=>snapshotMemberTickerSet(weeklyPortfolios.find(s=>s?.weekKey===key),'blue');
+  const blue31=blueMembersForWeek('2026-W31');
+  const blue32=blueMembersForWeek('2026-W32');
+  const blue33=blueMembersForWeek('2026-W33');
   const blueW31W32Same=blue31.size===10&&blue32.size===10&&[...blue31].every(x=>blue32.has(x));
   const blueOut3233=[...blue32].filter(x=>!blue33.has(x));
   const blueIn3233=[...blue33].filter(x=>!blue32.has(x));
   const blueW32W33OneSwap=blueOut3233.length===1&&blueIn3233.length===1;
-  return{companies,histories,marketPoints,transactions,priceDays,storageBytes,totalStorageBytes,missingSymbols,shortHistory,missingRsi,duplicateWeeks,unlockedWeeks,blueW31W32Same,blueW32W33OneSwap,blueOut3233,blueIn3233};
+  return{companies,histories,marketPoints,transactions,priceDays,storageBytes,totalStorageBytes,missingSymbols,shortHistory,missingRsi,codeAudit,duplicateWeeks,unlockedWeeks,blueW31W32Same,blueW32W33OneSwap,blueOut3233,blueIn3233};
 }
 function renderDatabaseHealth(){
   const h=databaseHealth(),p1=phaseOneIntegrity();
   const line=(ok,text)=>`${ok?'✅':'⚠️'} ${text}`;
-  document.getElementById('databaseHealth').innerHTML=[
+  const report=document.getElementById('databaseHealth');
+  report.style.whiteSpace='pre-wrap';
+  report.textContent=[
     line(true,`${h.companies} bolag`),
     line(true,`${h.histories} fundamentala historikposter`),
     line(true,`${h.marketPoints} marknadshistorikpunkter`),
@@ -2334,7 +2368,9 @@ function renderDatabaseHealth(){
     line(true,`${h.transactions} transaktioner`),
     line(h.storageBytes<4200000,`Bolagsdatabas ${(h.storageBytes/1024/1024).toFixed(2)} MB`),
     line(h.totalStorageBytes<4800000,`Total känd webbläsarlagring ${(h.totalStorageBytes/1024/1024).toFixed(2)} MB`),
-    line(runtimeCodeAudit().ok,'Kodöversyn v20.9.0: '+(runtimeCodeAudit().ok?'OK – inga dubbla veckor eller trasiga rullande motorer':'varning – kontrollera konsolen')),
+    line(h.codeAudit.ok,'Kodöversyn v'+h.codeAudit.version+': '+(h.codeAudit.ok?'OK – inga dubbla veckor eller trasiga rullande motorer':'varning – kontrollera aktuell vecka och rullande modeller')),
+    ...h.codeAudit.rollingModels.filter(m=>!m.ok).map(m=>line(false,`${m.model}: ${m.error||'Ingen rullande portfölj tillgänglig'}`)),
+    ...(!h.codeAudit.currentWeekExists?[line(false,`Aktuell vecka ${h.codeAudit.currentWeekKey} saknas`)]:[]),
     line(!h.duplicateWeeks, h.duplicateWeeks?`${h.duplicateWeeks} dubbla veckoportföljer finns`:'Exakt en portföljpost per ISO-vecka'),
     line(!h.unlockedWeeks, h.unlockedWeeks?`${h.unlockedWeeks} äldre veckor saknar veckolås`:'Alla sparade veckor är låsta'),
     line(h.blueW31W32Same,'Blå W31→W32: '+(h.blueW31W32Same?'0 byten (korrekt)':'medlemskap skiljer sig')),
@@ -2346,7 +2382,7 @@ function renderDatabaseHealth(){
     line(true,`${p1.repairedHistory} felkopplade historikposter bevarade men ignorerade`),
     line(!p1.brokenHistory,p1.brokenHistory?`${p1.brokenHistory} bolag har ofullständig äldre poänghistorik`:'Historikformatet är säkert'),
     line(!p1.missingWhite,p1.missingWhite?`${p1.missingWhite} bolag saknar komplett Vit-data`:'Alla bolag har komplett Vit-data')
-  ].join('<br>');
+  ].join('\n');
 }
 function restoreLocalBackup(){
   try{
@@ -2355,7 +2391,7 @@ function restoreLocalBackup(){
     if(!confirm(`Återställa lokal backup med ${backup.length} bolag?`))return;
     const current=cloneJson(rows);
     const restored=migrateDatabase(backup);
-    localStorage.setItem(storageKey,JSON.stringify(restored));
+    localStorage.setItem(storageKey,serializeRowsForStorage(restored));
     rows=restored;
     render();renderDatabaseHealth();
     toast('Lokal backup återställd');
@@ -9549,11 +9585,11 @@ function renderWeeklyFreshnessStatus(){
   const el=document.getElementById('weeklyFreshnessStatus');
   if(!el)return;
   const r=weeklyReadinessForTarget();
-  if(weeklyLastBlock&&!r.alreadyLocked){el.textContent=`v21.27.17 · ${weeklyLastBlock.weekKey||r.weekKey} · NY VECKA SPÄRRAD – ${weeklyLastBlock.reason}. Gamla veckor lämnas orörda.`;el.style.color='var(--yellow)';return;}
+  if(weeklyLastBlock&&!r.alreadyLocked){el.textContent=`v21.27.19 · ${weeklyLastBlock.weekKey||r.weekKey} · NY VECKA SPÄRRAD – ${weeklyLastBlock.reason}. Gamla veckor lämnas orörda.`;el.style.color='var(--yellow)';return;}
   const lock=r.alreadyLocked?'Veckan är redan sparad och ändras inte automatiskt.':
     r.ready?'Veckan får låsas från verifierade fredagskurser.':
     'NY VECKA SPÄRRAD – hämta/komplettera kurshistoriken och försök igen.';
-  el.textContent=`v21.27.17 · ${r.weekKey} · Handelsdag ${r.date} · ${lock} ${r.reason}. `+
+  el.textContent=`v21.27.19 · ${r.weekKey} · Handelsdag ${r.date} · ${lock} ${r.reason}. `+
     'Gamla veckor lämnas orörda. Använd ”Granska låsta veckor” för avvikelser.';
   el.style.color=r.alreadyLocked?'':r.ready?'var(--green)':'var(--yellow)';
 }
@@ -11336,17 +11372,18 @@ document.getElementById('developmentDirection').onchange=renderDevelopment;
 document.getElementById('developmentPeriod').onchange=()=>{developmentActiveSort=document.getElementById('developmentPeriod').value;renderDevelopment()};
 document.getElementById('developmentAnalysisModel').onchange=renderDevelopment;
 document.querySelectorAll('.dev-analysis-choice').forEach(b=>b.onclick=()=>setDevelopmentAnalysisMode(b.dataset.devAnalysis));
-document.getElementById('closeDetail').onclick=()=>document.getElementById('detailModal').classList.remove('open');document.getElementById('detailEdit').onclick=()=>{document.getElementById('detailModal').classList.remove('open');editRow(detailIndex)};document.getElementById('detailNewQuarter').onclick=()=>{document.getElementById('detailModal').classList.remove('open');editRow(detailIndex);quarter()};document.getElementById('detailPeUpdate').onclick=()=>document.getElementById('peTool').classList.remove('hidden');document.getElementById('detailCorrectHistory').onclick=toggleHistoricalCorrectionV212716;document.getElementById('historyCorrectionCancel').onclick=()=>document.getElementById('historicalCorrectionTool').classList.add('hidden');document.getElementById('historyCorrectionEntry').onchange=refreshHistoricalCorrectionFieldOptionsV212716;document.getElementById('historyCorrectionField').onchange=refreshHistoricalCorrectionFieldV212716;document.getElementById('historyCorrectionShowAuto').onchange=refreshHistoricalCorrectionEntriesV212716;document.getElementById('historyCorrectionSave').onclick=saveHistoricalCorrectionV212716;document.getElementById('cancelPeUpdate').onclick=()=>document.getElementById('peTool').classList.add('hidden');document.getElementById('newPrice').oninput=pePreview;document.getElementById('savePeUpdate').onclick=savePe;document.getElementById('txType').onchange=reasonUI;document.getElementById('saveTx').onclick=saveTx;document.getElementById('wipe').onclick=()=>{if(confirm('Radera allt?')){rows=[];persist();render()}};async function exportBackup(){
-  const suggested='Levande-aktier-'+new Date().toISOString().slice(0,10)+'.json';
+document.getElementById('closeDetail').onclick=()=>document.getElementById('detailModal').classList.remove('open');document.getElementById('detailEdit').onclick=()=>{document.getElementById('detailModal').classList.remove('open');editRow(detailIndex)};document.getElementById('detailNewQuarter').onclick=()=>{document.getElementById('detailModal').classList.remove('open');editRow(detailIndex);quarter()};document.getElementById('detailPeUpdate').onclick=()=>document.getElementById('peTool').classList.remove('hidden');document.getElementById('detailCorrectHistory').onclick=toggleHistoricalCorrectionV212716;document.getElementById('historyCorrectionCancel').onclick=()=>document.getElementById('historicalCorrectionTool').classList.add('hidden');document.getElementById('historyCorrectionEntry').onchange=refreshHistoricalCorrectionFieldOptionsV212716;document.getElementById('historyCorrectionField').onchange=refreshHistoricalCorrectionFieldV212716;document.getElementById('historyCorrectionShowAuto').onchange=refreshHistoricalCorrectionEntriesV212716;document.getElementById('historyCorrectionSave').onclick=saveHistoricalCorrectionV212716;document.getElementById('cancelPeUpdate').onclick=()=>document.getElementById('peTool').classList.add('hidden');document.getElementById('newPrice').oninput=pePreview;document.getElementById('savePeUpdate').onclick=savePe;document.getElementById('txType').onchange=reasonUI;document.getElementById('saveTx').onclick=saveTx;document.getElementById('wipe').onclick=()=>{if(confirm('Radera allt?')){rows=[];persist();render()}};async function exportBackup(compactMobile=false){
+  const compact=compactMobile===true;
+  const suggested='Levande-aktier-'+new Date().toISOString().slice(0,10)+(compact?'-mobil':'')+'.json';
   const content=JSON.stringify({
     format:'MomentumScoreBackup',
     version:'7.6',
     exportedAt:new Date().toISOString(),
-    rows,
+    rows:compact?packRowsForStorage(rows):rows,
     benchmarkHistories,
     weeklyPortfolios,
     weeklySettings:loadWeeklySettings()
-  },null,2);
+  },null,compact?0:2);
   try{
     if('showSaveFilePicker' in window){
       const handle=await window.showSaveFilePicker({
@@ -11368,11 +11405,13 @@ document.getElementById('closeDetail').onclick=()=>document.getElementById('deta
   setTimeout(()=>URL.revokeObjectURL(a.href),1000);
   toast('Säkerhetskopian laddades ner');
 }
-document.getElementById('exportBtn').onclick=exportBackup;
+document.getElementById('exportBtn').onclick=()=>exportBackup(false);
+document.getElementById('exportCompactMobileBtn').onclick=()=>exportBackup(true);
 
 function extractImportedRows(parsed){
   if(Array.isArray(parsed))return parsed;
   if(parsed&&Array.isArray(parsed.rows))return parsed.rows;
+  if(parsed?.rows?.format==='MomentumScoreRowsCompact1')return unpackRowsFromStorage(parsed.rows);
   if(parsed&&Array.isArray(parsed.data))return parsed.data;
   if(parsed&&Array.isArray(parsed.companies))return parsed.companies;
   throw new Error('Filen innehåller ingen bolagslista');
@@ -11417,6 +11456,8 @@ async function importSelectedFile(file){
   const oldRows=rows;
   const oldStored=localStorage.getItem(storageKey);
   const oldVersion=localStorage.getItem(dbVersionKey);
+  const importOtherKeys=[benchmarkKey,weeklyPortfolioKey,weeklySettingsKey];
+  const oldOtherStorage=importOtherKeys.map(key=>[key,localStorage.getItem(key)]);
 
   setImportStatus(`Läser ${file.name}…`);
   const text=await file.text();
@@ -11438,11 +11479,11 @@ async function importSelectedFile(file){
   setImportStatus(`Sparar ${result.clean.length} bolag i webbläsaren…`);
   await new Promise(resolve=>setTimeout(resolve,0));
 
-  const compact=JSON.stringify(result.clean);
+  const compact=serializeRowsForStorage(result.clean);
   try{
-    localStorage.removeItem(backupKey);
-    localStorage.removeItem(benchmarkKey);
-    localStorage.removeItem(storageKey);
+    removeRecreatableLocalCaches();
+    // Replace the imported dataset as a unit, including all auxiliary data.
+    for(const key of [storageKey,...importOtherKeys])localStorage.removeItem(key);
     localStorage.setItem(storageKey,compact);
     if(Object.keys(importedBenchmarks).length)localStorage.setItem(benchmarkKey,JSON.stringify(importedBenchmarks));
     if(importedWeekly.length)localStorage.setItem(weeklyPortfolioKey,JSON.stringify(importedWeekly));
@@ -11450,8 +11491,9 @@ async function importSelectedFile(file){
     localStorage.setItem(dbVersionKey,String(appDbVersion));
   }catch(e){
     try{
-      localStorage.removeItem(storageKey);
+      for(const key of [storageKey,...importOtherKeys,dbVersionKey])localStorage.removeItem(key);
       if(oldStored!==null)localStorage.setItem(storageKey,oldStored);
+      for(const [key,value] of oldOtherStorage)if(value!==null)localStorage.setItem(key,value);
       if(oldVersion!==null)localStorage.setItem(dbVersionKey,oldVersion);
     }catch(restoreError){console.error('Återställning misslyckades',restoreError)}
     rows=oldRows;
@@ -11506,7 +11548,7 @@ function auditLockedWeeklyPortfoliosV212712(){
           missing:readiness.missing,short:readiness.short},
         status:indexMismatch||priceMismatches.length||missingHistoricalPrices.length||!readiness.ready?'kontrollera':'godkänd'}
     });
-  return {engine:'MomentumScore v21.27.17',createdAt:nowISO(),readOnly:true,
+  return {engine:'MomentumScore v21.27.19',createdAt:nowISO(),readOnly:true,
     note:'Endast avvikelsekontroll; historiska val/affärer har inte ändrats.',
     totalWeeks:weeks.length,flaggedWeeks:weeks.filter(w=>w.status!=='godkänd').length,weeks}
 }
@@ -11687,7 +11729,7 @@ async function fetchFirstWeekHistoryV212713(){
     validateNoDataLoss(originalRows,newRows);
     const oldDb=localStorage.getItem(storageKey),oldBench=localStorage.getItem(benchmarkKey);
     try{
-      localStorage.setItem(storageKey,JSON.stringify(newRows));
+      localStorage.setItem(storageKey,serializeRowsForStorage(newRows));
       localStorage.setItem(benchmarkKey,JSON.stringify(newBenchmarks));
     }catch(error){
       try{
@@ -12188,10 +12230,35 @@ document.getElementById('settingsWeeklyRepairExport').onclick=exportWeeklyRepair
 document.getElementById('settingsWeeklyRepairApply').onclick=applyWeeklyRepairV212714;
 
 document.getElementById('saveSettings').onclick=saveMarketSettings;
-document.getElementById('checkDatabase').onclick=renderDatabaseHealth;
+function runDatabaseHealthCheck(){
+  try{renderDatabaseHealth();return true}catch(error){
+    console.error('Databaskontroll misslyckades',error);
+    const report=document.getElementById('databaseHealth');
+    if(report)report.textContent='Databaskontrollen kunde inte slutföras: '+(error?.message||String(error));
+    return false;
+  }
+}
+document.getElementById('checkDatabase').onclick=runDatabaseHealthCheck;
 document.getElementById('cleanupDatabase').onclick=()=>{
   if(!confirm('Städa databasen? Dubbletter och återskapningsbar analyscache rensas. Kursdagar som behövs för första veckans beräkning behålls, liksom fundamentala uppgifter och transaktioner.'))return;
-  try{applyLeanStorageCleanup();render();renderDatabaseHealth()}catch(error){alert('Städningen misslyckades: '+(error?.message||'okänt fel'))}
+  try{applyLeanStorageCleanup()}catch(error){alert('Städningen misslyckades: '+(error?.message||'okänt fel'));return}
+  try{render()}catch(error){console.error('Städningen sparades men uppdateringen av vyn misslyckades',error);toast('Städningen sparades, men vyn kunde inte uppdateras.')}
+  runDatabaseHealthCheck();
+};
+document.getElementById('compactMobileDatabase').onclick=()=>{
+  const before=totalKnownLocalStorageBytes();
+  try{
+    const packed=serializeRowsForStorage(rows);
+    // Verify round-trip before replacing the stored data.
+    const restored=unpackRowsFromStorage(JSON.parse(packed));
+    if(JSON.stringify(restored)!==JSON.stringify(rows))throw new Error('Komprimeringskontrollen misslyckades');
+    removeRecreatableLocalCaches();
+    localStorage.setItem(storageKey,packed);
+    const after=totalKnownLocalStorageBytes();
+    document.getElementById('cleanupDatabaseStatus').textContent=`Mobilanpassad lagring: ${(before/1048576).toFixed(2)} → ${(after/1048576).toFixed(2)} MB totalt. Alla kurser, historikposter, fundamenta och portföljer bevarades. Kompakt lagring används automatiskt även vid nästa uppdatering.`;
+    toast('Mobilanpassad lagring sparad');
+  }catch(error){document.getElementById('cleanupDatabaseStatus').textContent='Mobilanpassningen misslyckades: '+(error?.message||String(error));return}
+  runDatabaseHealthCheck();
 };
 document.getElementById('updatePrices').onclick=()=>updateAllPrices(false);
 try{
